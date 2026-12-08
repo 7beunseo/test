@@ -87,13 +87,20 @@ class ItemEncoder(nn.Module):
 class Recommender(nn.Module):
     def __init__(self, data, item_count, dim, mode):
         super().__init__()
-        self.encoder = ItemEncoder(data, dim, item_count)
-        self.mode = mode
-        self.prior = nn.Sequential(nn.Linear(dim * 3 + 1, dim), nn.Tanh(), nn.Linear(dim, 1))
-        self.relevance = nn.Sequential(nn.Linear(4 * dim, dim * 2), nn.ReLU(), nn.Linear(dim * 2, 1))
-        if mode != "base":
+        self.native = mode.startswith("naml_")
+        self.mode = mode.removeprefix("naml_")
+        if self.native:
+            from q90_e2e_comparators import FullBaseline
+            baseline = FullBaseline(data, "naml", dim=dim)
+            self.encoder = baseline.encoder
+            self.native_pool = baseline.user_pool
+        else:
+            self.encoder = ItemEncoder(data, dim, item_count)
+            self.prior = nn.Sequential(nn.Linear(dim * 3 + 1, dim), nn.Tanh(), nn.Linear(dim, 1))
+            self.relevance = nn.Sequential(nn.Linear(4 * dim, dim * 2), nn.ReLU(), nn.Linear(dim * 2, 1))
+        if self.mode != "base":
             self.excess_scale = nn.Parameter(torch.tensor(-.4327521))
-        if mode in ("centered", "uncentered", "single"):
+        if self.mode in ("centered", "uncentered", "single"):
             self.relationship = nn.Linear(dim, 16, bias=False)
             self.condition = nn.Linear(dim, 16)
             nn.init.zeros_(self.condition.weight)
@@ -108,17 +115,25 @@ class Recommender(nn.Module):
         else:
             target, history = cached[items], cached[history_ids]
         valid = history_ids.ne(0)
-        count = valid.sum(1, keepdim=True)
-        mean = history.sum(1) / count.clamp_min(1)
-        expanded = mean.unsqueeze(1).expand_as(history)
-        position = torch.linspace(-1, 0, history.shape[1], device=history.device)
-        position = position.view(1, -1, 1).expand(len(items), -1, -1)
-        logits = self.prior(torch.cat((history, expanded, history * expanded, position), dim=-1)).squeeze(-1)
-        weight = (logits.sigmoid() + 1e-5) * valid
-        weight = weight / weight.sum(1, keepdim=True).clamp_min(1e-12)
-        user_vector = (weight.unsqueeze(-1) * history).sum(1)
-        raw = self.relevance(torch.cat((target, user_vector, target * user_vector,
-                                       (target - user_vector).abs()), dim=1)).squeeze(-1)
+        if self.native:
+            pool = self.native_pool
+            logits = (torch.tanh(history @ pool.W + pool.b) @ pool.q).squeeze(-1)
+            weight = logits.masked_fill(~valid, -1e4).softmax(-1) * valid
+            raw = (target * (weight.unsqueeze(-1) * history).sum(1)).sum(1)
+            target, history = F.normalize(target, dim=-1, eps=1e-6), F.normalize(history, dim=-1, eps=1e-6)
+            refs = F.normalize(refs, dim=-1, eps=1e-6)
+        else:
+            count = valid.sum(1, keepdim=True)
+            mean = history.sum(1) / count.clamp_min(1)
+            expanded = mean.unsqueeze(1).expand_as(history)
+            position = torch.linspace(-1, 0, history.shape[1], device=history.device)
+            position = position.view(1, -1, 1).expand(len(items), -1, -1)
+            logits = self.prior(torch.cat((history, expanded, history * expanded, position), dim=-1)).squeeze(-1)
+            weight = (logits.sigmoid() + 1e-5) * valid
+            weight = weight / weight.sum(1, keepdim=True).clamp_min(1e-12)
+            user_vector = (weight.unsqueeze(-1) * history).sum(1)
+            raw = self.relevance(torch.cat((target, user_vector, target * user_vector,
+                                           (target - user_vector).abs()), dim=1)).squeeze(-1)
         if self.mode == "base":
             return raw
 
@@ -157,7 +172,12 @@ def rows(panel, index, device):
 
 @torch.no_grad()
 def reference_vectors(model, ref_ids, chunk=256):
-    return torch.cat([model.encoder(ids) for ids in ref_ids.split(chunk)])
+    training = model.encoder.training
+    model.encoder.eval()
+    try:
+        return torch.cat([model.encoder(ids) for ids in ref_ids.split(chunk)])
+    finally:
+        model.encoder.train(training)
 
 
 @torch.inference_mode()
@@ -212,9 +232,13 @@ def train(args):
     modes = PRIMARY if args.stage == "primary" else COMPARATORS[args.dataset]
     if args.stage == "ablation":
         modes = ("uncentered", "single")
+    elif args.stage == "naml_control":
+        if args.dataset != "mind":
+            raise ValueError("The matched NAML controls currently use MIND news inputs.")
+        modes = ("naml", "naml_q90", "naml_centered")
     for mode in modes:
         torch.manual_seed(args.seed)
-        if mode in (*PRIMARY, "uncentered", "single"):
+        if mode in (*PRIMARY, "uncentered", "single", "naml_q90", "naml_centered"):
             model = Recommender(data, item_count, args.dim, mode).to(device)
         else:
             from q90_e2e_comparators import FullBaseline
@@ -269,7 +293,7 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=ADAPTERS)
-    parser.add_argument("--stage", choices=("primary", "comparators", "ablation"), default="primary")
+    parser.add_argument("--stage", choices=("primary", "comparators", "ablation", "naml_control"), default="primary")
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--max-pairs", type=int, default=60000)
