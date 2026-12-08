@@ -1,0 +1,6 @@
+__pycache__/
+q90_e2e_results/
+downloads/
+*.zip
+*.partial
+*.pt
