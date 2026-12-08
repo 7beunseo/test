@@ -31,7 +31,9 @@ def run_dataset(dataset, seed, max_pairs):
     env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
     stages = ("primary", "comparators", "ablation")
     if dataset == "mind":
-        stages += ("naml_control",)
+        stages += ("naml_control", "naml_ablation")
+    else:
+        stages += ("din_control",)
     for stage in stages:
         if (logs / stage / "RESULT.json").is_file():
             continue

@@ -175,8 +175,12 @@ class FullBaseline(nn.Module):
 
     def din_score(self, targets, history, users):
         valid = history.ne(0)
-        query = self.items(self.item_index[targets]) + self.category(self.categories[targets])
-        seen = self.items(self.item_index[history]) + self.category(self.categories[history])
+        return self.din_from_vectors(self.din_item_vectors(targets), self.din_item_vectors(history), valid, users)
+
+    def din_item_vectors(self, items):
+        return self.items(self.item_index[items]) + self.category(self.categories[items])
+
+    def din_from_vectors(self, query, seen, valid, users):
         candidate = query[:, None].expand_as(seen)
         terms = torch.cat((seen, candidate, seen - candidate, seen * candidate), dim=-1)
         relevance = self.activation(terms).squeeze(-1) * valid

@@ -87,13 +87,16 @@ class ItemEncoder(nn.Module):
 class Recommender(nn.Module):
     def __init__(self, data, item_count, dim, mode):
         super().__init__()
-        self.native = mode.startswith("naml_")
-        self.mode = mode.removeprefix("naml_")
+        self.native = mode.split("_", 1)[0] if mode.startswith(("naml_", "din_")) else None
+        self.mode = mode.split("_", 1)[1] if self.native else mode
         if self.native:
             from q90_e2e_comparators import FullBaseline
-            baseline = FullBaseline(data, "naml", dim=dim)
-            self.encoder = baseline.encoder
-            self.native_pool = baseline.user_pool
+            baseline = FullBaseline(data, self.native, dim=dim)
+            if self.native == "naml":
+                self.encoder = baseline.encoder
+                self.native_pool = baseline.user_pool
+            else:
+                self.din = baseline
         else:
             self.encoder = ItemEncoder(data, dim, item_count)
             self.prior = nn.Sequential(nn.Linear(dim * 3 + 1, dim), nn.Tanh(), nn.Linear(dim, 1))
@@ -106,22 +109,28 @@ class Recommender(nn.Module):
             nn.init.zeros_(self.condition.weight)
             nn.init.zeros_(self.condition.bias)
 
-    def forward(self, items, history_ids, user, refs, ref_users, cached=None):
+    def encode_items(self, ids):
+        return self.din.din_item_vectors(ids) if self.native == "din" else self.encoder(ids)
+
+    def forward(self, items, history_ids, user, refs, ref_users, cached=None, return_components=False,
+                return_diagnostics=False):
         if cached is None:
             ids, inverse = torch.unique(torch.cat((items, history_ids.flatten())), return_inverse=True)
-            encoded = self.encoder(ids)
+            encoded = self.encode_items(ids)
             target = encoded[inverse[:len(items)]]
             history = encoded[inverse[len(items):]].reshape(*history_ids.shape, -1)
         else:
             target, history = cached[items], cached[history_ids]
         valid = history_ids.ne(0)
-        if self.native:
+        if self.native == "naml":
             pool = self.native_pool
             logits = (torch.tanh(history @ pool.W + pool.b) @ pool.q).squeeze(-1)
             weight = logits.masked_fill(~valid, -1e4).softmax(-1) * valid
             raw = (target * (weight.unsqueeze(-1) * history).sum(1)).sum(1)
-            target, history = F.normalize(target, dim=-1, eps=1e-6), F.normalize(history, dim=-1, eps=1e-6)
-            refs = F.normalize(refs, dim=-1, eps=1e-6)
+        elif self.native == "din":
+            from q90_e2e_comparators import mapped
+            raw = self.din.din_from_vectors(target, history, valid, mapped(user, self.din.user_index))
+            weight = valid.float() / valid.sum(1, keepdim=True).clamp_min(1)
         else:
             count = valid.sum(1, keepdim=True)
             mean = history.sum(1) / count.clamp_min(1)
@@ -136,6 +145,9 @@ class Recommender(nn.Module):
                                            (target - user_vector).abs()), dim=1)).squeeze(-1)
         if self.mode == "base":
             return raw
+        if self.native:
+            target, history = F.normalize(target, dim=-1, eps=1e-6), F.normalize(history, dim=-1, eps=1e-6)
+            refs = F.normalize(refs, dim=-1, eps=1e-6)
 
         with torch.no_grad():
             eligible = user.unsqueeze(1).ne(ref_users)
@@ -146,7 +158,11 @@ class Recommender(nn.Module):
             lo, hi = position.floor().long(), position.ceil().long()
             threshold = descending.gather(1, lo).lerp(descending.gather(1, hi), position.frac())
             ref_mean = (eligible.float() @ refs) / count_ref
-        evidence = ((history * target.unsqueeze(1)).sum(-1) - threshold).relu() * weight
+        excess = ((history * target.unsqueeze(1)).sum(-1) - threshold).relu() * valid
+        evidence = excess * weight
+        if return_components or return_diagnostics:
+            q90_only = raw + F.softplus(self.excess_scale) * evidence.sum(1)
+        gate = None
         if self.mode != "q90":
             x = self.relationship(history)
             if self.mode != "uncentered":
@@ -154,8 +170,12 @@ class Recommender(nn.Module):
             weighted = weight.unsqueeze(2) * x
             partners = x if self.mode == "single" else weighted.sum(1, keepdim=True) - weighted
             interaction = (x * partners * self.condition(target).unsqueeze(1)).sum(-1) / 4
-            evidence = evidence * (1 + .5 * interaction.tanh())
-        return raw + F.softplus(self.excess_scale) * evidence.sum(1)
+            gate = 1 + .5 * interaction.tanh()
+            evidence = evidence * gate
+        full = raw + F.softplus(self.excess_scale) * evidence.sum(1)
+        if return_diagnostics:
+            return raw, q90_only, full, excess, valid, gate if gate is not None else torch.ones_like(excess)
+        return (raw, q90_only, full) if return_components else full
 
 
 def make_panel(data):
@@ -172,12 +192,13 @@ def rows(panel, index, device):
 
 @torch.no_grad()
 def reference_vectors(model, ref_ids, chunk=256):
-    training = model.encoder.training
-    model.encoder.eval()
+    encoder = model.din if model.native == "din" else model.encoder
+    training = encoder.training
+    encoder.eval()
     try:
-        return torch.cat([model.encoder(ids) for ids in ref_ids.split(chunk)])
+        return torch.cat([model.encode_items(ids) for ids in ref_ids.split(chunk)])
     finally:
-        model.encoder.train(training)
+        encoder.train(training)
 
 
 @torch.inference_mode()
@@ -236,9 +257,17 @@ def train(args):
         if args.dataset != "mind":
             raise ValueError("The matched NAML controls currently use MIND news inputs.")
         modes = ("naml", "naml_q90", "naml_centered")
+    elif args.stage == "naml_ablation":
+        if args.dataset != "mind":
+            raise ValueError("The matched NAML ablations require MIND.")
+        modes = ("naml_uncentered", "naml_single")
+    elif args.stage == "din_control":
+        if args.dataset != "kuairec":
+            raise ValueError("The matched DIN controls currently use KuaiRec video inputs.")
+        modes = ("din_q90", "din_centered")
     for mode in modes:
         torch.manual_seed(args.seed)
-        if mode in (*PRIMARY, "uncentered", "single", "naml_q90", "naml_centered"):
+        if mode in (*PRIMARY, "uncentered", "single") or mode.startswith(("naml_", "din_")):
             model = Recommender(data, item_count, args.dim, mode).to(device)
         else:
             from q90_e2e_comparators import FullBaseline
@@ -278,7 +307,7 @@ def train(args):
         print(f"{mode} selected epoch {best[1]}, TEST predictions frozen", flush=True)
         del model, optimizer
     freeze = dict(protocol=data["protocol"], seed=args.seed, stage=args.stage, models=summaries,
-                  epochs=args.epochs, pairs_per_epoch=[len(pos) for pos, _ in pairs],
+                  epochs=args.epochs, embedding_dim=args.dim, pairs_per_epoch=[len(pos) for pos, _ in pairs],
                   panels={name: {"candidates": len(panel.items), "lists": len(panel.lengths)}
                           for name, panel in (("fit", fit), ("valid", valid), ("test", test))},
                   reference_refresh_steps=args.reference_refresh, encoder_jointly_trained=True,
@@ -301,7 +330,8 @@ def train(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=ADAPTERS)
-    parser.add_argument("--stage", choices=("primary", "comparators", "ablation", "naml_control"), default="primary")
+    parser.add_argument("--stage", choices=("primary", "comparators", "ablation", "naml_control",
+                                            "naml_ablation", "din_control"), default="primary")
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--max-pairs", type=int, default=60000)
