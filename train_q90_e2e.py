@@ -113,7 +113,7 @@ class Recommender(nn.Module):
         return self.din.din_item_vectors(ids) if self.native == "din" else self.encoder(ids)
 
     def forward(self, items, history_ids, user, refs, ref_users, cached=None, return_components=False,
-                return_diagnostics=False):
+                return_diagnostics=False, score_mode="full"):
         if cached is None:
             ids, inverse = torch.unique(torch.cat((items, history_ids.flatten())), return_inverse=True)
             encoded = self.encode_items(ids)
@@ -157,9 +157,12 @@ class Recommender(nn.Module):
             position = (count_ref - 1) * .1
             lo, hi = position.floor().long(), position.ceil().long()
             threshold = descending.gather(1, lo).lerp(descending.gather(1, hi), position.frac())
-            ref_mean = (eligible.float() @ refs) / count_ref
+            if score_mode != "q90" and self.mode in ("centered", "single"):
+                ref_mean = (eligible.float() @ refs) / count_ref
         excess = ((history * target.unsqueeze(1)).sum(-1) - threshold).relu() * valid
         evidence = excess * weight
+        if score_mode == "q90":
+            return raw + F.softplus(self.excess_scale) * evidence.sum(1)
         if return_components or return_diagnostics:
             q90_only = raw + F.softplus(self.excess_scale) * evidence.sum(1)
         gate = None
@@ -202,7 +205,7 @@ def reference_vectors(model, ref_ids, chunk=256):
 
 
 @torch.inference_mode()
-def predict(model, panel, ref_ids, ref_users, item_count, batch_size, device):
+def predict(model, panel, ref_ids, ref_users, item_count, batch_size, device, score_mode="full"):
     model.eval()
     if isinstance(model, Recommender):
         all_items = torch.arange(item_count, device=device)
@@ -212,17 +215,22 @@ def predict(model, panel, ref_ids, ref_users, item_count, batch_size, device):
         cache, refs = None, None
         model.refresh_item_cache()
     scores = np.empty(len(panel.items), dtype=np.float32)
+    q90_scores = np.empty_like(scores) if score_mode == "both" else None
     for start in range(0, len(scores), batch_size):
         stop = min(start + batch_size, len(scores))
         batch = rows(panel, np.arange(start, stop), device)
-        result = (model(*batch, refs, ref_users, cached=cache) if isinstance(model, Recommender)
+        result = (model(*batch, refs, ref_users, cached=cache, score_mode=score_mode,
+                        return_components=score_mode == "both") if isinstance(model, Recommender)
                   else model(*batch))
+        if q90_scores is not None:
+            _, q90, result = result
+            q90_scores[start:stop] = q90.cpu().numpy()
         scores[start:stop] = result.cpu().numpy()
     if not isinstance(model, Recommender):
         model.clear_item_cache()
-    if not np.isfinite(scores).all():
+    if not np.isfinite(scores).all() or (q90_scores is not None and not np.isfinite(q90_scores).all()):
         raise ValueError("Invalid score after recommendation model inference.")
-    return scores
+    return (scores, q90_scores) if q90_scores is not None else scores
 
 
 def train(args):
@@ -265,6 +273,9 @@ def train(args):
         if args.dataset != "kuairec":
             raise ValueError("The matched DIN controls currently use KuaiRec video inputs.")
         modes = ("din_q90", "din_centered")
+    elif args.stage == "dual_selection":
+        backbone = "naml" if args.dataset == "mind" else "din"
+        modes = (f"{backbone}_centered", f"{backbone}_q90")
     for mode in modes:
         torch.manual_seed(args.seed)
         if mode in (*PRIMARY, "uncentered", "single") or mode.startswith(("naml_", "din_")):
@@ -274,7 +285,10 @@ def train(args):
             model = FullBaseline(data, mode, dim=args.dim).to(device)
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate)
         model_started = perf_counter()
-        best, curve = (-float("inf"), 0, None), []
+        dual = args.stage == "dual_selection" and mode.endswith("_centered")
+        score_modes = ("full", "q90") if dual else ("full",)
+        best = {key: (-float("inf"), 0, None) for key in score_modes}
+        curves = {key: [] for key in score_modes}
         for epoch, (positive, negative) in enumerate(pairs, start=1):
             model.train()
             for step, start in enumerate(range(0, len(positive), args.batch_size)):
@@ -291,20 +305,38 @@ def train(args):
                 optimizer.step()
                 if epoch == 1 and step == 0:
                     print(f"{mode} first train step loss={loss.item():.6f}", flush=True)
-            scores = predict(model, valid, ref_ids, ref_users, item_count, args.eval_batch_size, device)
-            metric = valid_rank.measure(scores)["ndcg10"]
-            curve.append(metric)
-            print(f"{mode} epoch {epoch}/{args.epochs} pairs={len(positive):,} VALID NDCG@10={metric:.8f}", flush=True)
-            if metric > best[0]:
-                best = (metric, epoch, {key: value.detach().cpu().clone() for key, value in model.state_dict().items()})
-        model.load_state_dict(best[2])
-        torch.save(best[2], output / f"{mode}.pt")
-        scores = predict(model, test, ref_ids, ref_users, item_count, args.eval_batch_size, device)
-        all_scores[mode] = scores
-        summaries[mode] = dict(epoch=best[1], validation_ndcg10=curve,
-                               prediction_sha256=sha256(memoryview(scores)).hexdigest(),
-                               seconds=round(perf_counter() - model_started, 1))
-        print(f"{mode} selected epoch {best[1]}, TEST predictions frozen", flush=True)
+            scores = predict(model, valid, ref_ids, ref_users, item_count, args.eval_batch_size, device,
+                             score_mode="both" if dual else "full")
+            by_mode = scores if dual else (scores,)
+            for score_key, values in zip(score_modes, by_mode, strict=True):
+                metric = valid_rank.measure(values)["ndcg10"]
+                curves[score_key].append(metric)
+                print(f"{mode} {score_key} epoch {epoch}/{args.epochs} pairs={len(positive):,} "
+                      f"VALID NDCG@10={metric:.8f}", flush=True)
+                if metric > best[score_key][0]:
+                    best[score_key] = (metric, epoch, {key: value.detach().cpu().clone()
+                                                      for key, value in model.state_dict().items()})
+        for score_key in score_modes:
+            _, selected_epoch, state = best[score_key]
+            variant = mode if score_key == "full" else f"{mode}_q90_infer"
+            checkpoint = f"{variant}.pt"
+            model.load_state_dict(state)
+            torch.save(state, output / checkpoint)
+            score = predict(model, test, ref_ids, ref_users, item_count, args.eval_batch_size, device,
+                            score_mode="both" if dual and score_key == "full" else score_key)
+            if dual and score_key == "full":
+                score, q90_at_full_epoch = score
+                same = f"{mode}_q90_at_gate_epoch"
+                all_scores[same] = q90_at_full_epoch
+                summaries[same] = dict(epoch=selected_epoch, selection="full", inference="q90",
+                                       checkpoint=checkpoint, diagnostic=True,
+                                       prediction_sha256=sha256(memoryview(q90_at_full_epoch)).hexdigest())
+            all_scores[variant] = score
+            summaries[variant] = dict(epoch=selected_epoch, validation_ndcg10=curves[score_key],
+                                      selection=score_key, inference=score_key, checkpoint=checkpoint,
+                                      prediction_sha256=sha256(memoryview(score)).hexdigest(),
+                                      seconds=round(perf_counter() - model_started, 1))
+            print(f"{variant} selected epoch {selected_epoch}, TEST predictions frozen", flush=True)
         del model, optimizer
     freeze = dict(protocol=data["protocol"], seed=args.seed, stage=args.stage, models=summaries,
                   epochs=args.epochs, embedding_dim=args.dim, pairs_per_epoch=[len(pos) for pos, _ in pairs],
@@ -331,7 +363,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=ADAPTERS)
     parser.add_argument("--stage", choices=("primary", "comparators", "ablation", "naml_control",
-                                            "naml_ablation", "din_control"), default="primary")
+                                            "naml_ablation", "din_control", "dual_selection"), default="primary")
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument("--max-pairs", type=int, default=60000)

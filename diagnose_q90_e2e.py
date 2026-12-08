@@ -129,11 +129,16 @@ def compare(ranking, scores):
 
 
 @torch.inference_mode()
-def run(dataset, seed, naml=False, batch_size=768):
+def run(dataset, seed, naml=False, batch_size=768, *, din=False):
+    if naml and din:
+        raise ValueError("Choose one matched checkpoint family.")
     if naml and dataset != "mind":
         raise ValueError("The matched NAML diagnostic applies to MIND.")
+    if din and dataset != "kuairec":
+        raise ValueError("The matched DIN diagnostic applies to KuaiRec.")
     torch.set_num_threads(1)
-    stage = "naml_control" if naml else "primary"
+    matched = "naml" if naml else "din" if din else None
+    stage = f"{matched}_control" if matched else "primary"
     path = ROOT / "q90_e2e_results" / dataset / f"seed_{seed}" / stage
     trained = json.loads((path / "RESULT.json").read_text(encoding="utf-8"))
     data = load_data(dataset, seed, trained)
@@ -144,7 +149,7 @@ def run(dataset, seed, naml=False, batch_size=768):
     ref_ids = torch.as_tensor(data["ref_items"], device=device, dtype=torch.long)
     ref_users = torch.as_tensor(data["ref_users"], device=device, dtype=torch.long)
     test_scores, experiments, freeze_models = {}, {}, {}
-    modes = ("naml_centered",) if naml else ("q90", "centered")
+    modes = (f"{matched}_centered",) if matched else ("q90", "centered")
     for mode in modes:
         model = Recommender(data, item_count, trained.get("embedding_dim", 32), mode).to(device).eval()
         checkpoint = path / f"{mode}.pt"
@@ -199,7 +204,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=ADAPTERS)
     parser.add_argument("--seed", type=int, default=20261208)
-    parser.add_argument("--naml", action="store_true", help="Use the matched NAML centering checkpoint.")
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--naml", action="store_true", help="Use the matched NAML centering checkpoint.")
+    family.add_argument("--din", action="store_true", help="Use the matched DIN centering checkpoint.")
     parser.add_argument("--batch-size", type=int, default=768, help="Match the training evaluation batch size.")
     args = parser.parse_args()
-    run(args.dataset, args.seed, args.naml, args.batch_size)
+    run(args.dataset, args.seed, args.naml, args.batch_size, din=args.din)

@@ -40,4 +40,11 @@ python run_q90_e2e_queue.py
 
 ```powershell
 python diagnose_q90_e2e.py mind --naml --seed 20261208
+python diagnose_q90_e2e.py kuairec --din --seed 20261208
+```
+
+학습에서만 관계 게이트를 사용하는 버전은 아래 명령으로 비교합니다. 중심화 모델을 한 번 학습하면서 게이트 켬과 끔의 VALID 최고 에폭을 각각 선택합니다. 동일 시드의 Q90 단독 학습과 기존 비교 모델도 평가합니다.
+
+```powershell
+python run_q90_e2e_queue.py --dual-selection --additional-seed 20261209 --additional-seed 20261210
 ```

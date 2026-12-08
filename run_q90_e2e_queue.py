@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / "q90_e2e_results"
 
 
-def run_dataset(dataset, seed, max_pairs):
+def run_dataset(dataset, seed, max_pairs, dual_selection=False):
     logs = RESULTS / dataset / f"seed_{seed}"
     logs.mkdir(parents=True, exist_ok=True)
     if dataset == "kuairec":
@@ -34,6 +34,8 @@ def run_dataset(dataset, seed, max_pairs):
         stages += ("naml_control", "naml_ablation")
     else:
         stages += ("din_control",)
+    if dual_selection:
+        stages = ("dual_selection", "comparators")
     for stage in stages:
         if (logs / stage / "RESULT.json").is_file():
             continue
@@ -53,13 +55,34 @@ def run_dataset(dataset, seed, max_pairs):
     return 0
 
 
+def run_seeds(dataset, seeds, max_pairs, dual_selection, wait_din):
+    if dataset == "kuairec" and wait_din:
+        diagnostic = RESULTS / "kuairec" / "seed_20261208" / "din_control" / "DIAGNOSIS.json"
+        deadline = time.monotonic() + 600
+        while not diagnostic.is_file():
+            if time.monotonic() >= deadline:
+                print("The DIN fixed-checkpoint diagnostic is still pending.", flush=True)
+                return 1
+            time.sleep(5)
+    for seed in seeds:
+        code = run_dataset(dataset, seed, max_pairs, dual_selection)
+        if code:
+            return code
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=20261208)
+    parser.add_argument("--additional-seed", type=int, action="append", default=[])
     parser.add_argument("--max-pairs", type=int, default=60000)
     parser.add_argument("--dataset", choices=("mind", "kuairec"), action="append")
+    parser.add_argument("--dual-selection", action="store_true")
+    parser.add_argument("--wait-din-diagnosis", action="store_true")
     args = parser.parse_args()
     with ThreadPoolExecutor(max_workers=2) as pool:
         datasets = tuple(dict.fromkeys(args.dataset or ("mind", "kuairec")))
-        jobs = [pool.submit(run_dataset, name, args.seed, args.max_pairs) for name in datasets]
+        seeds = tuple(dict.fromkeys((args.seed, *args.additional_seed)))
+        jobs = [pool.submit(run_seeds, name, seeds, args.max_pairs, args.dual_selection, args.wait_din_diagnosis)
+                for name in datasets]
         raise SystemExit(int(any(code != 0 for code in [job.result() for job in jobs])))
