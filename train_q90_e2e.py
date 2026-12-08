@@ -279,6 +279,8 @@ def train(args):
         del model, optimizer
     freeze = dict(protocol=data["protocol"], seed=args.seed, stage=args.stage, models=summaries,
                   epochs=args.epochs, pairs_per_epoch=[len(pos) for pos, _ in pairs],
+                  panels={name: {"candidates": len(panel.items), "lists": len(panel.lengths)}
+                          for name, panel in (("fit", fit), ("valid", valid), ("test", test))},
                   reference_refresh_steps=args.reference_refresh, encoder_jointly_trained=True,
                   test_labels_opened=False)
     save_json(output / "FREEZE.json", freeze)
@@ -288,6 +290,12 @@ def train(args):
                                          seconds=round(perf_counter() - started, 1)))
     for mode, values in metrics.items():
         print(f"{mode} TEST {values}", flush=True)
+    if (ROOT / "q90_study_document.py").is_file():
+        try:
+            from q90_study_document import publish
+            publish()
+        except OSError as exc:
+            print(f"Results saved. Research document update needs a retry: {exc}", flush=True)
 
 
 def main():

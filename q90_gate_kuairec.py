@@ -78,13 +78,17 @@ def _read(path, basename, with_labels):
         dtypes["watch_ratio"] = np.float64
     parts = {col: [] for col in cols}
     n_rows = 0
+    undated = 0
     with ZipFile(path) as archive, archive.open(_member(archive, basename)) as source:
         for chunk in pd.read_csv(source, usecols=cols, dtype=dtypes, chunksize=250_000):
-            stamp = chunk["timestamp"].to_numpy()
-            if not np.isfinite(stamp).all() or (stamp <= 0).any():
+            raw_stamp = chunk["timestamp"].to_numpy()
+            missing = np.isnan(raw_stamp)
+            if np.isinf(raw_stamp).any() or (raw_stamp <= 0).any() or (basename == BIG and missing.any()):
                 raise ValueError(f"{basename} has invalid Unix timestamps.")
-            stamp = np.rint(stamp * 1_000).astype(np.int64)
-            keep = stamp < _time(VALID_END) if basename == BIG else stamp >= _time(VALID_END)
+            # The official small matrix includes undated rows. Without a timestamp, their
+            # membership in a chronological TEST window cannot be established.
+            stamp = np.where(missing, 0, np.rint(raw_stamp * 1_000)).astype(np.int64)
+            keep = ~missing & (stamp < _time(VALID_END) if basename == BIG else stamp >= _time(VALID_END))
             u = chunk["user_id"].to_numpy()[keep]
             i = chunk["video_id"].to_numpy()[keep]
             if (u < 0).any() or (i < 0).any():
@@ -98,13 +102,14 @@ def _read(path, basename, with_labels):
                     raise ValueError(f"{basename} has nonfinite retained watch ratios.")
                 parts["watch_ratio"].append((ratio > 2).astype(np.uint8))
             n_rows += len(chunk)
+            undated += int(missing.sum())
     if not parts["user_id"]:
         raise ValueError(f"{basename} is empty.")
     events = Events(*(np.concatenate(parts[col]) for col in cols[:3]),
                     np.concatenate(parts["watch_ratio"]) if with_labels else None)
     if not len(events.users):
         raise ValueError(f"No {basename} records satisfy the registered timestamp window.")
-    return events, n_rows
+    return events, n_rows, undated
 
 
 def _categories(path, n_items):
@@ -203,8 +208,8 @@ def _check_pair_disjoint(big, small, n_items):
 def prepare(seed):
     path = _archive()
     print(f"KuaiRec 2.0 reading FIT/VALID and outcome-blind TEST features from {path.name}", flush=True)
-    big, big_rows = _read(path, BIG, with_labels=True)
-    test_events, small_rows = _read(path, SMALL, with_labels=False)
+    big, big_rows, _ = _read(path, BIG, with_labels=True)
+    test_events, small_rows, test_undated = _read(path, SMALL, with_labels=False)
     fit = big.subset(big.timestamps < _time(FIT_END))
     fit_targets = fit.subset(fit.timestamps >= _time(REFERENCE_END))
     valid = big.subset(big.timestamps >= _time(FIT_END))
@@ -228,8 +233,8 @@ def prepare(seed):
     seen = np.bincount(fit.items, minlength=len(categories)) > 0
 
     def open_test_labels():
-        test_outcomes, _ = _read(path, SMALL, with_labels=True)
-        if _fingerprint(*test_outcomes.features()) != test_features_sha:
+        test_outcomes, _, undated = _read(path, SMALL, with_labels=True)
+        if undated != test_undated or _fingerprint(*test_outcomes.features()) != test_features_sha:
             raise ValueError("KuaiRec TEST exposure rows changed after score freezing.")
         return test_outcomes.labels[test_rows]
 
@@ -244,6 +249,8 @@ def prepare(seed):
             valid_before_local_date=VALID_END, timezone="UTC+08:00",
             big_total_events=big_rows, small_total_events=small_rows,
             test_events_retained=len(test_events.users),
+            test_undated_rows_excluded=test_undated,
+            small_dated_rows_before_validation_cutoff=small_rows - test_undated - len(test_events.users),
             retained_big_small_user_video_disjoint=True,
             valid_max_timestamp_ms=int(valid.timestamps.max()),
             test_min_timestamp_ms=int(test_events.timestamps.min()),

@@ -55,7 +55,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=20261208)
     parser.add_argument("--max-pairs", type=int, default=60000)
+    parser.add_argument("--dataset", choices=("mind", "kuairec"), action="append")
     args = parser.parse_args()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        jobs = [pool.submit(run_dataset, name, args.seed, args.max_pairs) for name in ("mind", "kuairec")]
+        datasets = tuple(dict.fromkeys(args.dataset or ("mind", "kuairec")))
+        jobs = [pool.submit(run_dataset, name, args.seed, args.max_pairs) for name in datasets]
         raise SystemExit(int(any(code != 0 for code in [job.result() for job in jobs])))

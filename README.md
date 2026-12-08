@@ -30,7 +30,7 @@ python run_q90_e2e_queue.py
 - **전체 학습 비교군**은 MIND의 NAML과 NRMS, KuaiRec의 DIN과 NeuMF입니다. 동일한 분할·FIT 순위쌍·학습 예산으로 비교하는 프로토콜 적용 구현입니다.
 - **Ablation**은 중심화 없는 관계 게이트와 단일 이력 게이트입니다.
 - **NAML 구조 대조**에서는 MIND의 NAML 인코더와 사용자 집계를 공유하는 Q90 단독과 중심화 Q90을 비교합니다. 두 모델은 초기 가중치부터 독립적으로 공동학습합니다.
-- **KuaiRec**은 big matrix를 시간순으로 FIT/VALID로 나누고, VALID 이후 small matrix에서 평가합니다. `watch_ratio > 2`를 양성으로 고정합니다.
+- **KuaiRec**은 big matrix를 시간순으로 FIT/VALID로 나누고, VALID 이후 small matrix에서 평가합니다. `watch_ratio > 2`를 양성으로 고정합니다. 시점을 확인할 수 없는 행은 점수 계산과 라벨 읽기 양쪽에서 같은 기준으로 제외합니다.
 - 모든 모델은 기본 5에폭을 학습합니다. 내부 VALID NDCG@10 최고 에폭을 선택하고 해당 모델의 TEST 예측을 동결한 뒤 TEST 정답을 로드합니다. 에폭당 기본 최대 60,000개의 FIT 순위쌍을 사용합니다.
 
 실행 로그, 선택 에폭, 예측 해시와 TEST 결과는 `q90_e2e_results/`에 저장됩니다. 데이터, 가중치와 실험 결과는 배포에 포함되지 않습니다. Recommenders의 NAML/NRMS 실행 코드에 대한 라이선스는 `licenses/recommenders_LICENSE.txt`에 있습니다.
