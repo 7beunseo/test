@@ -32,4 +32,21 @@ Each epoch visits every FIT slate that has at least two candidates and one posit
 
 The `score` command binds the predictions to the checkpoint and TEST geometry before `evaluate` opens the separately supplied outcome archive. Evaluation reports AUC, MRR, NDCG@5 and NDCG@10. The synthetic demo exercises the software interface.
 
+## Causal self-supervision
+
+Add `--auxiliary` to the OpportunityChoice training command and use a separate output directory. The auxiliary objective masks the last FIT-known click with a known primary category and predicts its category from at least two earlier FIT-known clicks. The history encoder and category decoder share their weights with the recommendation objective. Training adds this loss with weight 0.1. Checkpoint selection and TEST scoring still evaluate the same choice decoder. Run `python train_opportunity_choice.py check --auxiliary` to verify the masking and score path.
+
+## Published comparator architectures
+
+Use `--architecture gru4rec`, `sasrec`, `din`, or `dien` on the standalone training command. Each starts with fresh weights and uses the same numeric item encoder design, complete FIT slates, supervised cross-entropy, training budget, VALID checkpoint selection, and frozen TEST scoring as OpportunityChoice. Use the same seed and input files with a separate output directory for each architecture. The `score` command reconstructs the architecture from its checkpoint receipt. SASRec accepts up to 512 history positions.
+
+| Option | History mechanism | Original paper |
+| --- | --- | --- |
+| `gru4rec` | Recurrent session state | [Hidasi et al., Session-based Recommendations with Recurrent Neural Networks](https://arxiv.org/abs/1511.06939) |
+| `sasrec` | Causal self-attention with learned positions | [Kang and McAuley, Self-Attentive Sequential Recommendation](https://arxiv.org/abs/1808.09781) |
+| `din` | Candidate-conditioned local activation and history pooling | [Zhou et al., Deep Interest Network for Click-Through Rate Prediction](https://arxiv.org/abs/1706.06978) |
+| `dien` | GRU interest extraction and candidate-conditioned AUGRU | [Zhou et al., Deep Interest Evolution Network for Click-Through Rate Prediction](https://arxiv.org/abs/1809.03672) |
+
+These are adaptations for text-free KuaiRec and KuaiRand experiments. The shared training objective replaces the papers' original loss setups, including DIEN's auxiliary loss. The portable comparator module differs from the research module only in the import of the shared item encoder.
+
 See [data layout and chronology](DATA.md) for packing chronological KuaiRec or KuaiRand panels. Earlier metadata-only ERPR, numeric NAML/NRMS, DIN, and GRU4Rec experiments remain available through `train.py`. Run `python train.py train --help` for their architecture, mode, and masked-history options.
