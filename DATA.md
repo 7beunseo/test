@@ -1,6 +1,6 @@
 # Data format
 
-ERPR uses integer item IDs, primary and secondary category IDs, readers' past clicked item IDs, and binary outcomes for offered items. A slate is the set of items offered together at one impression. The package includes a synthetic example and expects you to provide any real dataset according to its license.
+OpportunityChoice and ERPR use integer item IDs, primary and secondary category IDs, readers' past clicked item IDs, and binary outcomes for offered items. A slate is the set of items offered together at one impression. The package includes a synthetic example and expects you to provide any real dataset according to its license.
 
 ```sh
 python data.py demo --out ./demo_data
@@ -31,7 +31,7 @@ Let `S` be the number of slates, `N` the total candidate rows, and `H` the fixed
 
 The group for slate `s` is `items[offsets[s]:offsets[s+1]]`. Each slate has at least one candidate. Each history has at least one column. Use zeros for missing history and keep the remaining clicks in time order, oldest first. Entirely empty histories may be represented by all zeros. The loader preserves stored positions. Use the same padding convention and width across splits when constructing panels, preferably following the data preparation protocol you are reproducing. Multiple clicks and repeated offered item occurrences can be represented. Candidate IDs and nonzero history IDs must index the shared catalog.
 
-Convert timestamped logs into impression slates before packing. For each impression, use only the reader's clicks from before that impression when forming its history. Use a deterministic chronological split or a documented held-out reader design. The item embedding vocabulary comes from items seen in FIT offers or FIT click histories. The ERPR child opportunity table uses only labeled FIT impressions. Use VALID to choose the model checkpoint.
+Convert timestamped logs into impression slates before packing. For each impression, use only the reader's clicks from before that impression when forming its history. Use a deterministic chronological split or a documented held-out reader design. The item embedding vocabulary comes from items seen in FIT offers or FIT click histories. OpportunityChoice uses the candidate occurrences in each supplied slate to compute category opportunities. The earlier ERPR child opportunity table uses only labeled FIT impressions. Use VALID to choose the model checkpoint.
 
 ```python
 import numpy as np
