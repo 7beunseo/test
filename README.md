@@ -4,6 +4,9 @@ Train recommendation models from numeric item IDs, categorical IDs, and causal c
 
 ## Models and controls
 
+- `independent_erpr` is a separately trained encoder and decoder. It uses gated fusion of numeric item and category fields, dilated causal convolutions for click history, and candidate-conditioned retrieval for ranking. All modules start from scratch.
+- Its `erpr` mode lets retrieval weights contribute to a three-state posterior for the candidate's child topic, relative to the uniformly allocated FIT opportunity. The decoder scales the log ratio of the posterior prediction to its prior prediction and adds it to the candidate score. A history with zero supported evidence contributes zero. Its `base` mode keeps the same encoders and retrieval decoder.
+
 - `naml_pool` and `nrms_pool` are NAML-style and NRMS-style history pooling adaptations with a shared numeric encoder.
 - `din` and `gru4rec` are fixed-candidate adaptations of the DIN scorer and GRU4Rec history encoder.
 - `erpr` adds a weighted child-topic evidence term to the learned ranking score. The alternative `erpr_fixed` uses unweighted history counts.
@@ -18,10 +21,12 @@ Use Python 3.10 or later. Install the PyTorch build for your system and then ins
 ```sh
 python -m pip install -r requirements.txt
 python data.py demo --out demo
-python train.py train --fit demo/fit.npz --valid demo/valid.npz --catalog demo/catalog.npz --out runs/ssl-erpr --architecture nrms_pool --mode erpr --auxiliary
+python train.py train --fit demo/fit.npz --valid demo/valid.npz --catalog demo/catalog.npz --out runs/ssl-erpr --architecture independent_erpr --mode erpr --auxiliary
 python train.py score --fit demo/fit.npz --catalog demo/catalog.npz --test demo/test.npz --out runs/ssl-erpr
 python train.py evaluate --test demo/test.npz --labels demo/test_outcomes.npz --out runs/ssl-erpr
 ```
+
+The independent encoder and decoder are the default architecture. Explicitly select `--architecture nrms_pool` to rerun the earlier auxiliary comparison. The scoring and evaluation commands use the checkpoint in the requested output directory.
 
 Use a distinct output directory for every arm and seed. For the matched auxiliary comparison, use `--mode base` and `--mode erpr` with and without `--auxiliary`. Both experimental seeds are `26112101` and `26112102`. The recipe uses five epochs, Adam, four sampled negatives, and at most 60,000 positives per epoch. The earliest highest VALID NDCG@10 checkpoint is retained. Score each arm before opening outcomes. Evaluation emits AUC, MRR, NDCG@5 and NDCG@10.
 

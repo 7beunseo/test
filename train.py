@@ -10,6 +10,7 @@ import torch
 from torch.nn import functional as F
 
 from data import load_catalog, load_labels, load_panel, numeric_inputs, panel_sha256, Ranking, validate_panel_catalog
+from independent_erpr import IndependentERPR
 from model import MODELS, MetadataRecommender, fit_child_prevalence, fingerprint
 
 
@@ -119,14 +120,20 @@ def build(args, settings):
     inputs = numeric_inputs(catalog, fit)
     mode = settings["mode"]
     rates = None if mode == "base" else fit_child_prevalence(inputs, fit)
-    model = (HistoryAuxiliary(inputs, rates, mode) if settings["auxiliary"] else
-             MetadataRecommender(inputs, settings["architecture"], rates, mode=mode))
+    if settings["architecture"] == IndependentERPR.name:
+        variant = f"ssl_{mode}" if settings["auxiliary"] else mode
+        model = IndependentERPR(inputs, rates, mode=variant)
+    else:
+        model = (HistoryAuxiliary(inputs, rates, mode) if settings["auxiliary"] else
+                 MetadataRecommender(inputs, settings["architecture"], rates, mode=mode))
     return fit, catalog, model.to(args.device)
 
 
 def train(args):
-    if args.auxiliary and (args.architecture != "nrms_pool" or args.mode == "erpr_fixed"):
-        raise ValueError("The registered auxiliary controls use the same NRMS-pool baseline and ERPR.")
+    independent = args.architecture == IndependentERPR.name
+    if (args.auxiliary and args.architecture not in ("nrms_pool", IndependentERPR.name)
+            or args.mode == "erpr_fixed" and (args.auxiliary or independent)):
+        raise ValueError("The independent backbone and the auxiliary arms support base and erpr modes.")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     settings = dict(architecture=args.architecture, mode=args.mode, auxiliary=args.auxiliary, seed=args.seed,
@@ -159,7 +166,8 @@ def train(args):
         history, best_index, best_state = saved["history"], saved["best_index"], saved["best_state"]
     for epoch in range(len(history) + 1, EPOCHS + 1):
         model.train()
-        model.cache = None
+        if not independent:
+            model.cache = None
         groups, rows = fit_pairs(fit, rng)
         for first in range(0, len(groups), BATCH):
             chosen = rows[first:first + BATCH]
@@ -168,7 +176,8 @@ def train(args):
             logits, _ = model(*inputs)
             loss = F.cross_entropy(logits, torch.zeros(len(chosen), device=args.device, dtype=torch.long))
             if args.auxiliary:
-                loss = loss + SSL_WEIGHT * model.auxiliary_loss(inputs[0])
+                auxiliary = model.auxiliary(inputs[0])[0] if independent else model.auxiliary_loss(inputs[0])
+                loss = loss + SSL_WEIGHT * auxiliary
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             optimizer.step()
@@ -256,7 +265,7 @@ def main():
         command.add_argument("--catalog", required=True, type=Path)
         command.add_argument("--device", choices=("cuda", "cpu"), default="cuda" if torch.cuda.is_available() else "cpu")
     fitting.add_argument("--valid", required=True, type=Path)
-    fitting.add_argument("--architecture", choices=MODELS, default="nrms_pool")
+    fitting.add_argument("--architecture", choices=(*MODELS, IndependentERPR.name), default=IndependentERPR.name)
     fitting.add_argument("--mode", choices=MODES, default="erpr")
     fitting.add_argument("--seed", type=int, default=26112101)
     fitting.add_argument("--auxiliary", action="store_true")
@@ -265,6 +274,8 @@ def main():
     evaluating.add_argument("--labels", required=True, type=Path)
     args = parser.parse_args()
     torch.set_num_threads(1)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
     {"train": train, "score": score, "evaluate": evaluate}[args.action](args)
 
 
