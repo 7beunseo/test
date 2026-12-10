@@ -1,8 +1,8 @@
 __pycache__/
-q90_e2e_results/
-downloads/
-*.zip
-*.partial
-*.ranges
-*.download
+.venv/
+demo/
+runs/
+*.npz
+*.npy
 *.pt
+*.log
